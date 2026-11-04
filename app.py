@@ -48,6 +48,16 @@ except ImportError:          # the optimizer phase has not landed yet
 
 APP_TITLE = "Zoomies"
 
+# The clients Zoomies keeps in step, in the order they are told. Each one
+# answers config_path, config_stamp, plan_limits and write - see
+# clientsync.py - so the poll walks this rather than naming them one at a
+# time. The name is what the log line says.
+CLIENTS = (
+    ("opencode", opencode),
+    ("dsh", dsh),
+    ("hermes", hermes),
+)
+
 # Every layout draws the same controller. The name is what config.json and
 # --layout use; the first entry is the default.
 LAYOUTS = {
@@ -346,25 +356,18 @@ class Zoomies:
         self.preset_var = tk.StringVar()
         self.kv_var = tk.StringVar(value=backends.KV_CACHE_START)
 
-        # What opencode was last told about the running servers, so the
-        # poll only opens its config when something has actually changed.
-        self._opencode_seen = None
-        self._opencode_moan = ""
-
-        # The same, for the DeepSeek Harness. Kept apart from opencode's so
-        # that one client's unreadable config does not stop the other from
-        # being told, and so either can be written without the other's
-        # stamp going stale.
-        self._dsh_seen = None
-        self._dsh_moan = ""
-
-        # And for Hermes. It is the odd one of the three: it has no model
-        # catalogue, only a single pin, because llama.cpp serves one model at
-        # a time - so there is nothing to add to, only a selection to keep
-        # current. Before this it was never synced and went stale on every
-        # swap.
-        self._hermes_seen = None
-        self._hermes_moan = ""
+        # What each client was last told about the running servers, so the
+        # poll only opens a config when something has actually changed, and
+        # what each last complained about, so an unreadable config is said
+        # once rather than at every load.
+        #
+        # Per client rather than one pair for all three, which is the whole
+        # reason CLIENTS is walked instead of branched on: the three configs
+        # fail independently - one can be mid-save or hand broken while the
+        # others are fine - and a shared signature would let a write to one
+        # mask a drift in another.
+        self._client_seen = {name: None for name, _ in CLIENTS}
+        self._client_moan = {name: "" for name, _ in CLIENTS}
 
         self.vars, self.dirty = {}, {}
         keys = [k for row in backends.SETTING_ROWS for k in row if k]
@@ -1297,11 +1300,19 @@ class Zoomies:
 
     def _live_other(self):
         """{luid: bytes} each card holds now, less any model server that
-        "One model at a time" would unload before this load."""
+        "One model at a time" would unload before this load.
+
+        A sleeping card's parked memory counts as held unless that unload
+        is coming: it is a model server's, back on the card at its next
+        request, but the counters cannot say whose, so it cannot be
+        subtracted per process like the rest."""
         snap = self.metrics.snapshot() if self.metrics else {}
-        used = {g["luid"]: g["used"] for g in snap.get("gpus") or []
+        unloading = self.one_at_a_time.get()
+        used = {g["luid"]: g["used"] + (0 if unloading
+                                        else g.get("parked") or 0)
+                for g in snap.get("gpus") or []
                 if g.get("used") is not None}
-        if used and self.one_at_a_time.get():
+        if used and unloading:
             for pid, mem in (snap.get("gpu_procs") or {}).items():
                 if mem["dedicated"] < 256 * 1024 ** 2 or \
                         not metrics.model_server(pid):
@@ -1417,6 +1428,17 @@ class Zoomies:
                             "Bad.TLabel")
             self._spill_status = True
             self._alert("Model spilling into system RAM", text, split)
+
+    def _with_budgets(self, snap):
+        """snap, with what each card really hands out added to its row, so
+        the live bars fill to that rather than the sticker size. A copy:
+        the metrics thread owns the rows, and _learn_vram tells one sample
+        from the next by the identity of their list."""
+        gpus = snap.get("gpus")
+        if not gpus:
+            return snap
+        return dict(snap, gpus=[dict(g, budget=state.vram_budget(
+            self._vram_limits, g.get("key"), g["vram"])) for g in gpus])
 
     def _learn_vram(self, snap):
         """Remember what each card actually hands out.
@@ -1736,7 +1758,7 @@ class Zoomies:
             return
         self.set_status("")
         if not plan.edits:
-            self._show_text("opencode reasoning", plan.summary(),
+            self._show_text("opencode sync", plan.summary(),
                             notes=[plan.path])
             return
 
@@ -1752,10 +1774,11 @@ class Zoomies:
                      % (plan.path, len(plan.changed),
                         "" if len(plan.changed) == 1 else "s", backup))
             self.set_status("opencode config updated.", "Ok.TLabel")
-        self._show_text("opencode reasoning", plan.summary(),
-                        notes=["%s - only reasoning and variants change, and "
-                               "the current file is backed up first."
-                               % plan.path],
+        self._show_text("opencode sync", plan.summary(),
+                        notes=["%s - only the reasoning, variants, sampling "
+                               "and limit blocks change, and the current file "
+                               "is backed up first. Anything under Notes is "
+                               "reported, not written." % plan.path],
                         action=("Write changes", apply))
 
     def _load(self):
@@ -2220,151 +2243,64 @@ class Zoomies:
             self.shared["loaded"] = loaded
             self.shared["status"] = status
             self.shared["polled"] = True
-        self._sync_opencode_limits(loaded)
-        self._sync_dsh_limits(loaded)
-        self._sync_hermes_limits(loaded)
+        for name, module in CLIENTS:
+            self._sync_client_limits(name, module, loaded)
 
-    def _sync_opencode_limits(self, loaded):
-        """Keep opencode's idea of the context in step with the servers.
+    def _sync_client_limits(self, name, module, loaded):
+        """Keep one client's idea of the context in step with the servers.
 
-        opencode reads the window size out of its own config and never asks
-        the server, so a number left over from an earlier load decides when
-        it compacts. Hooked onto the poll rather than onto the load button
-        this covers every way a model can come up, including a server
-        started outside Zoomies, and costs a set comparison when nothing has
-        changed.
+        All three clients read the window size out of their own config and
+        never ask the server, so a number left over from an earlier load is
+        what decides when they compact. Hooked onto the poll rather than onto
+        the load button this covers every way a model can come up, including
+        a server started outside Zoomies, and costs a set comparison when
+        nothing has changed.
 
-        The servers are half of what can go out of step: the config itself
-        is edited by hand, by the full sync, and by us, so its stamp is in
-        the comparison too. Without it a number that went wrong while the
-        same server stayed up - or a write that could not happen because the
-        file was mid-edit - would stand until something was loaded or
-        unloaded.
+        The servers are half of what can go out of step: a config is edited
+        by hand, by the full sync, and by us, so its stamp is in the
+        comparison too. Without it a number that went wrong while the same
+        server stayed up - or a write that could not happen because the file
+        was mid-edit - would stand until something was loaded or unloaded.
+
+        Only the context and the reply budget are touched here. What a model
+        may be sent - levels, variants, sampling numbers - needs the presets
+        and every chat template read, and it can report that a value will be
+        ignored downstream, so it stays on the button where somebody is
+        there to read the answer. The exception, for opencode, is a sampling
+        number saved as a string: llama.cpp refuses every request carrying
+        one, and unquoting it changes no value, so that is fixed here too.
         """
         servers = tuple(sorted(
             (model.endpoint, model.id, model.context) for model in loaded
             if model.backend == "llamacpp" and model.context))
-        signature = (servers, opencode.config_stamp())
-        if signature == self._opencode_seen:
+        signature = (servers, module.config_stamp())
+        if signature == self._client_seen[name]:
             return
-        self._opencode_seen = signature
+        self._client_seen[name] = signature
         if not servers:
             return
         try:
-            plan = opencode.plan_limits(loaded=loaded)
-            if plan.changed:
-                opencode.write(plan, backup=False)
+            plan = module.plan_limits(loaded=loaded)
+            if plan.edits:
+                module.write(plan, backup=False)
                 for line in plan.changed:
-                    self.out_queue.put(("line", "[zoomies] opencode " + line))
+                    self.out_queue.put(("line", "[zoomies] %s %s" % (name, line)))
                 # Our own write moved the stamp; record where we left it so
                 # the next poll does not read the file back to find itself.
-                self._opencode_seen = (servers, opencode.config_stamp())
-            self._opencode_moan = ""
+                self._client_seen[name] = (servers, module.config_stamp())
+            for note in plan.notes:
+                self.out_queue.put(("line", "[zoomies] %s: %s" % (name, note)))
+            self._client_moan[name] = ""
         except (OSError, ValueError) as exc:
             # A config that is missing, half-edited or not ours to parse is
-            # not worth interrupting a load over. Said once, then left until
-            # something changes rather than repeated at every load.
-            if str(exc) != self._opencode_moan:
-                self._opencode_moan = str(exc)
+            # not worth interrupting a load over - and a client may well not
+            # be installed at all. Said once, then left until something
+            # changes rather than repeated at every load.
+            if str(exc) != self._client_moan[name]:
+                self._client_moan[name] = str(exc)
                 self.out_queue.put(
-                    ("line", "[zoomies] could not tell opencode the context: %s"
-                     % exc))
-
-    def _sync_dsh_limits(self, loaded):
-        """Keep the DeepSeek Harness's idea of the context in step.
-
-        Same reasoning as _sync_opencode_limits, and the same shape: dsh
-        reads the window out of its own settings.yaml and never asks the
-        server, so a number left over from an earlier load decides when it
-        compacts. Its own default is 1,000,000, which no local server comes
-        near, and it does not clamp the reply budget against the window
-        either - so the context and maxTokens both have to be written.
-
-        dsh serves one model at a time, so the model dsh has selected is
-        written too: a selection naming anything else cannot be served.
-
-        Deliberately a second pass rather than a branch inside opencode's.
-        The two configs fail independently - one can be mid-save or hand
-        broken while the other is fine - and a shared signature would let a
-        write to one mask a drift in the other.
-        """
-        servers = tuple(sorted(
-            (model.endpoint, model.id, model.context) for model in loaded
-            if model.backend == "llamacpp" and model.context))
-        signature = (servers, dsh.config_stamp())
-        if signature == self._dsh_seen:
-            return
-        self._dsh_seen = signature
-        if not servers:
-            return
-        try:
-            plan = dsh.plan_limits(loaded=loaded)
-            if plan.edits:
-                dsh.write(plan, backup=False)
-                for line in plan.changed:
-                    self.out_queue.put(("line", "[zoomies] dsh " + line))
-                # Our own write moved the stamp; record where we left it so
-                # the next poll does not read the file back to find itself.
-                self._dsh_seen = (servers, dsh.config_stamp())
-            for note in plan.notes:
-                self.out_queue.put(("line", "[zoomies] dsh: " + note))
-            self._dsh_moan = ""
-        except (OSError, ValueError) as exc:
-            # A settings file that is missing, half-edited or not ours to
-            # parse is not worth interrupting a load over. Said once, then
-            # left until something changes.
-            if str(exc) != self._dsh_moan:
-                self._dsh_moan = str(exc)
-                self.out_queue.put(
-                    ("line", "[zoomies] could not tell dsh the context: %s"
-                     % exc))
-
-    def _sync_hermes_limits(self, loaded):
-        """Keep Hermes's single model pin in step with the server.
-
-        Same reasoning and the same shape as the two above, with one
-        difference that is worth stating: Hermes holds no catalogue. It pins
-        one model - `model.default` plus the `fallback_providers` entries
-        backing it - because llama.cpp serves one at a time, so there is no
-        entry to add and nothing to leave alone. That also means it has no
-        equivalent of dsh's "port is serving something the catalog does not
-        list" note: whatever is up is simply what gets pinned.
-
-        A third pass rather than a branch in either of the others, for the
-        reason dsh's docstring gives: the three configs fail independently,
-        and a shared signature would let a write to one mask a drift in
-        another.
-        """
-        servers = tuple(sorted(
-            (model.endpoint, model.id, model.context) for model in loaded
-            if model.backend == "llamacpp" and model.context))
-        signature = (servers, hermes.config_stamp())
-        if signature == self._hermes_seen:
-            return
-        self._hermes_seen = signature
-        if not servers:
-            return
-        try:
-            plan = hermes.plan_limits(loaded=loaded)
-            if plan.edits:
-                hermes.write(plan, backup=False)
-                for line in plan.changed:
-                    self.out_queue.put(("line", "[zoomies] hermes " + line))
-                # Our own write moved the stamp; record where we left it so
-                # the next poll does not read the file back to find itself.
-                self._hermes_seen = (servers, hermes.config_stamp())
-            for note in plan.notes:
-                self.out_queue.put(("line", "[zoomies] hermes: " + note))
-            self._hermes_moan = ""
-        except (OSError, ValueError) as exc:
-            # A config that is missing, half-edited or not ours to parse is
-            # not worth interrupting a load over - and Hermes may well not be
-            # installed at all. Said once, then left until something changes.
-            if str(exc) != self._hermes_moan:
-                self._hermes_moan = str(exc)
-                self.out_queue.put(
-                    ("line", "[zoomies] could not tell hermes the context: %s"
-                     % exc))
+                    ("line", "[zoomies] could not tell %s the context: %s"
+                     % (name, exc)))
 
     def _poll_loop(self):
         n = 0
@@ -2430,7 +2366,7 @@ class Zoomies:
 
         if self.metrics is not None:
             snap = self.metrics.snapshot()
-            self.view.show_live(snap)
+            self.view.show_live(self._with_budgets(snap))
             # Learned first: the spill itself is the measurement that says
             # what the card that ran out will hand out, and the advice the
             # alert gives is worked out against exactly that number.

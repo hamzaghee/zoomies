@@ -153,6 +153,75 @@ class TheLoadTimeWriter(WithAConfig):
         self.assertIn("65536 -> 90112", plan.changed[0])
 
 
+class QuotedSamplingNumbers(WithAConfig):
+    """plan_limits also unquotes a sampling number saved as a string, which
+    llama.cpp refuses outright ("Field 'top_k': type must be number, but is
+    string"). That broke a loaded Ornith on 2026-10-11: the full sync had
+    been fixed to write numbers, but the strings an older one left behind
+    stayed, because only the button rewrites options and nobody pressed it."""
+
+    text = CONFIG.replace(
+        '"name": "the one that is up (64k)",',
+        '"name": "the one that is up (64k)",\n'
+        '          "options": { "temperature": "0.6", "topK": "20",'
+        ' "top_p": 0.95, "timeout": "30" },\n'
+        '          "variants": { "on": { "top_k": " 40 " }, "off": {} },'
+    ).replace(
+        '"name": "the one that is not (48k)",',
+        '"name": "the one that is not (48k)",\n'
+        '          "options": { "min_p": "0.05", "seed": "random" },')
+
+    def entry(self, text, mid, provider="zoomies"):
+        root = opencode.parse(text)
+        return root.get("provider").get(provider).get("models").get(mid).value
+
+    def test_strings_become_the_same_numbers(self):
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        served = self.entry(plan.new_text, "served:35b")
+        self.assertEqual(served["options"]["temperature"], 0.6)
+        self.assertEqual(served["options"]["topK"], 20)
+        self.assertEqual(served["variants"]["on"]["top_k"], 40)
+
+    def test_an_entry_that_is_down_is_unquoted_too(self):
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        idle = self.entry(plan.new_text, "idle:27b")
+        self.assertEqual(idle["options"]["min_p"], 0.05)
+        self.assertEqual(idle["limit"], self.limits(plan.text)["idle:27b"])
+
+    def test_what_is_not_a_sampling_number_is_left_as_written(self):
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        self.assertEqual(self.entry(plan.new_text, "served:35b")["options"]
+                         ["timeout"], "30")
+        self.assertEqual(self.entry(plan.new_text, "idle:27b")["options"]
+                         ["seed"], "random")
+
+    def test_a_provider_that_is_not_a_local_server_is_never_touched(self):
+        self.write(self.text.replace(
+            '"served:35b": { "limit"',
+            '"served:35b": { "options": { "top_k": "20" }, "limit"'))
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        self.assertEqual(self.entry(plan.new_text, "served:35b",
+                                    "somewhere-else")["options"]["top_k"], "20")
+
+    def test_the_rest_of_the_file_is_kept(self):
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        self.assertIn("// Local models served by Zoomies.", plan.new_text)
+        self.assertIn('"top_p": 0.95, "timeout": "30" }', plan.new_text)
+
+    def test_what_is_written_is_said_out_loud(self):
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        served = next(c for c in plan.changed if c.startswith("zoomies/served"))
+        self.assertIn('topK "20" -> 20', served)
+        self.assertIn("65536 -> 90112", served)
+        self.assertTrue(any(c.startswith("zoomies/idle") for c in plan.changed))
+
+    def test_a_clean_config_is_not_written_again(self):
+        plan = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        self.write(plan.new_text)
+        again = opencode.plan_limits(self.path, [Server("served:35b", 90112)])
+        self.assertEqual(again.edits, [])
+
+
 class TheFullSync(WithAConfig):
     """plan_sync: the same rule, from the half that also writes reasoning
     levels and sampling numbers."""

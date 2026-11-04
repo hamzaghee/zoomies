@@ -24,8 +24,8 @@ import metrics
 import processes
 import vram
 from ui_common import (ACCENT, BAD, BG, BG_FIELD, BG_PANEL, BORDER, FG, FG_DIM,
-                       FONT_MONO, OK_GREEN, WARN, backend_names, fill_combo,
-                       human_bytes, until)
+                       FONT_MONO, OK_GREEN, WARN, VramBar, backend_names,
+                       fill_combo, held, human_bytes, until, vram_text)
 
 # Segoe Fluent Icons ships with Windows 11 and MDL2 Assets with Windows 10;
 # both put the same glyphs at the same code points.
@@ -1340,9 +1340,7 @@ class CompactLayout:
                 name.pack(side="left")
                 mem = ttk.Label(head, text="", style="Dim.TLabel")
                 mem.pack(side="right")
-                bar = ttk.Progressbar(self.gpu_box, mode="determinate",
-                                      maximum=1000,
-                                      style="Zoom.Thin.Horizontal.TProgressbar")
+                bar = VramBar(self.gpu_box, self.px(6))
                 bar.pack(fill="x")
                 self._gpu_rows.append((name, mem, bar))
         for gpu, (name, mem, bar) in zip(gpus, self._gpu_rows):
@@ -1351,16 +1349,11 @@ class CompactLayout:
                                  else "%.0f%% busy" % pct))
             if used is None:
                 self._set(mem, "-")
-                bar.configure(value=0)
+                bar.set(None, 0)
             else:
-                # Spilled bytes are in system RAM, so "used" leaves them out
-                # and the bar can look comfortable on the card that ran out.
-                spilled = gpu.get("spilled") or 0
-                self._set(mem, "%s / %.0f GB%s" % (
-                    vram.gb(used), gpu["vram"] / float(vram.GB),
-                    " +%s in RAM" % vram.gb(spilled) if spilled else ""))
-                bar.configure(value=min(1000, int(1000.0 * used
-                                                  / max(1, gpu["vram"]))))
+                self._set(mem, vram_text(gpu, vram.gb, " +%s in RAM"))
+                bar.set(held(gpu), gpu.get("budget") or gpu["vram"],
+                        gpu.get("spilled") or 0)
         spills = snap.get("spills") or []
         if spills:
             named = {g["luid"]: g["name"] for g in gpus if g.get("luid")}

@@ -26,6 +26,90 @@ FONT = ("Segoe UI", 9)
 FONT_BOLD = ("Segoe UI", 9, "bold")
 FONT_MONO = ("Consolas", 9)
 
+# Under the stripes of the part of a model that spilled into system RAM.
+SPILL_BG = "#5a2a2e"
+# How close to a card's budget its bar turns amber.
+VRAM_NEAR_FULL = 512 * 1024 ** 2
+
+
+class VramBar(tk.Canvas):
+    """One card's memory, measured against what it really hands out.
+
+    A ttk bar cannot draw this. It fills against one maximum, and both
+    things that matter here sit past the end of it: Windows keeps back part
+    of every card, so a card is full before its sticker size, and whatever
+    spilled is in system RAM, so it is not in "used" at all. A card that
+    had run out drew as a bar with room to spare.
+
+    So the bar is scaled to the card's budget - the most it has been seen
+    to hand out - and a spill is drawn on the end in red stripes, with the
+    bar rescaled to hold both. A spilling bar is always full, and the
+    striped share is how much of the model is running from RAM.
+    """
+
+    def __init__(self, parent, height):
+        tk.Canvas.__init__(self, parent, height=height, bg=BG_FIELD,
+                           highlightthickness=0, bd=0)
+        self._value = None
+        self.bind("<Configure>", lambda e: self._draw())
+
+    def set(self, used, budget, spilled=0):
+        """Bytes. used None draws an empty bar. Redraws only on change:
+        the panels call this five times a second."""
+        value = (used, budget, spilled)
+        if value != self._value:
+            self._value = value
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        width, height = self.winfo_width(), self.winfo_height()
+        if not self._value or self._value[0] is None or width <= 1:
+            return
+        used, budget, spilled = self._value
+        if not spilled:
+            colour = WARN if budget - used < VRAM_NEAR_FULL else ACCENT
+            edge = int(width * min(1.0, used / float(max(1, budget))))
+            self.create_rectangle(0, 0, edge, height, fill=colour, width=0)
+            return
+        edge = int(width * used / float(used + spilled))
+        self.create_rectangle(0, 0, edge, height, fill=BAD, width=0)
+        self.create_rectangle(edge, 0, width, height, fill=SPILL_BG, width=0)
+        # 45-degree stripes, each cut to the spilled part by hand: a canvas
+        # has no clipping, and stipple patterns are unreliable on Windows.
+        step = max(4, height)
+        for x in range(edge - height, width, step):
+            start, end = max(0, edge - x), min(height, width - x)
+            if start < end:
+                self.create_line(x + start, height - start, x + end,
+                                 height - end, fill=BAD, width=2)
+        self.create_line(edge, 0, edge, height, fill=BG, width=2)
+
+
+def vram_text(gpu, gb, in_ram=" + %s GB in RAM"):
+    """"12.3 / 15.4 GB usable" for a card row, budget and spill included.
+
+    gpu: a metrics row with "budget" added by the controller. gb: the
+    bytes-to-text formatter (vram.gb), passed in so this module need not
+    import vram. "usable" only when the budget was measured: otherwise it
+    is just the sticker figure, and calling that usable claims too much.
+    A sleeping card is counted at what it holds, not the near-zero Windows
+    shows for it while asleep, and says so."""
+    vram = gpu["vram"]
+    budget = gpu.get("budget") or vram
+    measured = budget < vram - 64 * 1024 ** 2
+    spilled = gpu.get("spilled") or 0
+    return "%s / %s GB%s%s%s" % (gb(held(gpu)), gb(budget),
+                                 " usable" if measured else "",
+                                 ", asleep" if gpu.get("parked") else "",
+                                 in_ram % gb(spilled) if spilled else "")
+
+
+def held(gpu):
+    """What a card holds: what is on it, plus what it parked while asleep
+    (metrics.PARKED_MIN_BYTES) and gets back on the next request."""
+    return gpu["used"] + (gpu.get("parked") or 0)
+
 
 class PresetDialog(tk.Toplevel):
     """Name a preset and say what it is for.
