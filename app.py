@@ -1297,11 +1297,19 @@ class Zoomies:
 
     def _live_other(self):
         """{luid: bytes} each card holds now, less any model server that
-        "One model at a time" would unload before this load."""
+        "One model at a time" would unload before this load.
+
+        A sleeping card's parked memory counts as held unless that unload
+        is coming: it is a model server's, back on the card at its next
+        request, but the counters cannot say whose, so it cannot be
+        subtracted per process like the rest."""
         snap = self.metrics.snapshot() if self.metrics else {}
-        used = {g["luid"]: g["used"] for g in snap.get("gpus") or []
+        unloading = self.one_at_a_time.get()
+        used = {g["luid"]: g["used"] + (0 if unloading
+                                        else g.get("parked") or 0)
+                for g in snap.get("gpus") or []
                 if g.get("used") is not None}
-        if used and self.one_at_a_time.get():
+        if used and unloading:
             for pid, mem in (snap.get("gpu_procs") or {}).items():
                 if mem["dedicated"] < 256 * 1024 ** 2 or \
                         not metrics.model_server(pid):
@@ -1417,6 +1425,17 @@ class Zoomies:
                             "Bad.TLabel")
             self._spill_status = True
             self._alert("Model spilling into system RAM", text, split)
+
+    def _with_budgets(self, snap):
+        """snap, with what each card really hands out added to its row, so
+        the live bars fill to that rather than the sticker size. A copy:
+        the metrics thread owns the rows, and _learn_vram tells one sample
+        from the next by the identity of their list."""
+        gpus = snap.get("gpus")
+        if not gpus:
+            return snap
+        return dict(snap, gpus=[dict(g, budget=state.vram_budget(
+            self._vram_limits, g.get("key"), g["vram"])) for g in gpus])
 
     def _learn_vram(self, snap):
         """Remember what each card actually hands out.
@@ -2430,7 +2449,7 @@ class Zoomies:
 
         if self.metrics is not None:
             snap = self.metrics.snapshot()
-            self.view.show_live(snap)
+            self.view.show_live(self._with_budgets(snap))
             # Learned first: the spill itself is the measurement that says
             # what the card that ran out will hand out, and the advice the
             # alert gives is worked out against exactly that number.

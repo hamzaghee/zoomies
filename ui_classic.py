@@ -16,8 +16,8 @@ import metrics
 import processes
 import vram
 from ui_common import (ACCENT, BAD, BG, BG_PANEL, BORDER, FG, FG_DIM,
-                       FONT_MONO, WARN, backend_names, fill_combo,
-                       human_bytes, until)
+                       FONT_MONO, WARN, VramBar, backend_names, fill_combo,
+                       held, human_bytes, until, vram_text)
 
 
 class ClassicLayout:
@@ -982,8 +982,7 @@ class ClassicLayout:
                 name.pack(side="left")
                 mem = ttk.Label(head, text="", style="Dim.TLabel")
                 mem.pack(side="right")
-                bar = ttk.Progressbar(cell, mode="determinate", maximum=1000,
-                                      style="Zoom.Horizontal.TProgressbar")
+                bar = VramBar(cell, self.px(12))
                 bar.pack(fill="x")
                 self._gpu_cells.append((name, mem, bar))
 
@@ -993,18 +992,11 @@ class ClassicLayout:
                 gpu["name"], "" if pct is None else "   %.0f%% busy" % pct))
             if used is None:
                 mem.configure(text="-")
-                bar.configure(value=0)
+                bar.set(None, 0)
             else:
-                # Spilled bytes sit in system RAM, so they are missing from
-                # "used" and the bar can read comfortably on the one card
-                # that ran out. Said on the row rather than left to a label
-                # somewhere else that seems to contradict it.
-                spilled = gpu.get("spilled") or 0
-                mem.configure(text="%s / %.0f GB%s" % (
-                    vram.gb(used), gpu["vram"] / float(vram.GB),
-                    "   + %s GB in RAM" % vram.gb(spilled) if spilled else ""))
-                bar.configure(value=min(1000, int(
-                    1000.0 * used / max(1, gpu["vram"]))))
+                mem.configure(text=vram_text(gpu, vram.gb, "   + %s GB in RAM"))
+                bar.set(held(gpu), gpu.get("budget") or gpu["vram"],
+                        gpu.get("spilled") or 0)
 
         if snap.get("spills"):
             self.live_gpu.configure(text="Spilling into system RAM",

@@ -81,6 +81,8 @@ LUID_RE = re.compile(r"luid_0x([0-9A-Fa-f]+)_0x([0-9A-Fa-f]+)")
 PID_RE = re.compile(r"pid_(\d+)_")
 GPU_COUNTERS = (r"\GPU Engine(*)\Utilization Percentage",
                 r"\GPU Adapter Memory(*)\Dedicated Usage",
+                r"\GPU Adapter Memory(*)\Shared Usage",
+                r"\GPU Adapter Memory(*)\Total Committed",
                 r"\GPU Process Memory(*)\Dedicated Usage",
                 r"\GPU Process Memory(*)\Shared Usage")
 # A model server is "spilling" when this much of its memory sits in shared
@@ -89,6 +91,15 @@ GPU_COUNTERS = (r"\GPU Engine(*)\Utilization Percentage",
 # so the line sits well above that.
 SPILL_BYTES = 768 * 1024 ** 2
 SPILL_MIN_DEDICATED = 2 * 1024 ** 3    # only processes that hold a model
+# A card with no monitor goes to sleep a few seconds after the model on it
+# stops working, and Windows moves what it holds off the card until the
+# next request. "Dedicated Usage" then reads near zero while the model is
+# still loaded - measured on the second RX 6800 XT with Ornith-35B split
+# across both: 10.7 GB busy, 0.1 GB ten seconds after, back in two seconds
+# on the next request. "Total Committed" still counts it; what committed
+# holds beyond dedicated and shared is that parked memory. Below this it is
+# just bookkeeping slack (about 30 MB on a busy card).
+PARKED_MIN_BYTES = 512 * 1024 ** 2
 # Naming a card as the one that spilled needs more than its share of normal
 # staging, which spreads across every card a model is split over.
 SPILL_CARD_BYTES = 256 * 1024 ** 2
@@ -752,11 +763,14 @@ class Metrics:
     def sample_gpu(self):
         """({luid: max utilisation percent}, memory, error).
 
-        memory is {"used": {luid: bytes}, "procs": {pid: {"dedicated": n,
+        memory is {"used": {luid: bytes}, "parked": {luid: bytes},
+        "procs": {pid: {"dedicated": n,
         "shared": n, "by_card": {luid: n}, "shared_by_card": {luid: n}}}}:
         VRAM in use per card, and per process, summed over its cards and
         split by card. Shared memory is split by card too: which card a
         process could not fit on is the whole point of noticing a spill.
+        "parked" is what a sleeping card still holds but has moved off
+        itself - see PARKED_MIN_BYTES. It is not in "used".
 
         Windows reports one value per engine per process; Task Manager shows
         the highest per adapter rather than the sum, and so do we - summing
@@ -803,6 +817,7 @@ class Metrics:
                 return {}, {}, "no counter data"
             headers, values = rows[0], rows[-1]
             per_luid, used, procs = {}, {}, {}
+            shared, committed = {}, {}
             for header, value in zip(headers, values):
                 m = LUID_RE.search(header)
                 if not m:
@@ -817,7 +832,12 @@ class Metrics:
                 if "GPU Engine" in header:
                     per_luid[luid] = max(per_luid.get(luid, 0.0), number)
                 elif "GPU Adapter Memory" in header:
-                    used[luid] = int(number)
+                    if header.endswith("Shared Usage"):
+                        shared[luid] = int(number)
+                    elif header.endswith("Total Committed"):
+                        committed[luid] = int(number)
+                    else:
+                        used[luid] = int(number)
                 elif "GPU Process Memory" in header:
                     pid = PID_RE.search(header)
                     if pid:
@@ -830,7 +850,13 @@ class Metrics:
                         else:
                             entry["dedicated"] += int(number)
                             entry["by_card"][luid] = int(number)
-            return per_luid, {"used": used, "procs": procs}, ""
+            parked = {}
+            for luid, held in committed.items():
+                away = held - used.get(luid, 0) - shared.get(luid, 0)
+                if luid in used and away >= PARKED_MIN_BYTES:
+                    parked[luid] = away
+            return per_luid, {"used": used, "parked": parked,
+                              "procs": procs}, ""
         except OSError as exc:
             return {}, {}, str(exc)[:120]
         finally:
@@ -886,6 +912,8 @@ class Metrics:
                     "vram": adapter["vram"],
                     "pct": usage.get(adapter["luid"]),
                     "used": (memory.get("used") or {}).get(adapter["luid"]),
+                    "parked": (memory.get("parked") or {}).get(
+                        adapter["luid"], 0),
                     "spilled": per_card.get(adapter["luid"], 0),
                     "model_bytes": hosting.get(adapter["luid"], 0),
                 })
