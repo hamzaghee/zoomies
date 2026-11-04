@@ -31,18 +31,26 @@ level sends the same kwargs.
 
 Levels are listed least reasoning first on purpose: opencode runs titles and
 summaries with a model's first variant.
+
+Writing the number is not the same as the number being used, because
+opencode's config is not the only thing opencode reads. audit() says where a
+value written here loses to something further down - another config file, an
+agent, a variant, a name opencode recognises - and it runs with every full
+sync, because a setting that is quietly ignored looks exactly like one that
+is quietly wrong.
 """
 
-import hashlib
 import json
 import os
 import re
-import time
 
 import backends
+import clientsync
 import optimizer
 import reasoning
 import state
+
+from clientsync import Plan, local_port
 
 # opencode's own guesses (transform.ts, variants()): no levels for these
 # names, low / medium / high for any other reasoning model on
@@ -52,15 +60,35 @@ OPENCODE_NO_GUESS = ("deepseek-chat", "deepseek-reasoner", "deepseek-r1",
                      "big-pickle")
 OPENCODE_GUESSES = ("low", "medium", "high")
 
-_LOCAL_URL = re.compile(r"^https?://(?:127\.0\.0\.1|localhost):(\d+)")
+CLIENT = "opencode"
+
+# Where opencode looks, in the order it merges them: later wins. The global
+# folder's three files are all read, so the one Zoomies writes has to be the
+# last of them that exists, and OPENCODE_CONFIG - which opencode merges after
+# the lot - has to be written instead when it is set. What this list cannot
+# cover is a project's own opencode.json, which opencode merges after
+# everything here; audit() says so rather than pretending otherwise.
+GLOBAL_FILES = ("config.json", "opencode.json", "opencode.jsonc")
+
+
+def config_folder():
+    return os.path.join(os.path.expanduser("~"), ".config", "opencode")
 
 
 def config_path():
+    """The file to write: the last one opencode reads that we can own.
+
+    OPENCODE_CONFIG first, because opencode merges it after the global
+    folder and a value there would beat anything written in the folder.
+    Otherwise the global folder, last file first: opencode merges
+    config.json, then opencode.json, then opencode.jsonc, so writing an
+    earlier one while a later one exists would write a value that loses.
+    """
     override = os.environ.get("OPENCODE_CONFIG")
     if override:
         return override
-    folder = os.path.join(os.path.expanduser("~"), ".config", "opencode")
-    for name in ("opencode.jsonc", "opencode.json"):
+    folder = config_folder()
+    for name in reversed(GLOBAL_FILES):
         path = os.path.join(folder, name)
         if os.path.exists(path):
             return path
@@ -68,23 +96,7 @@ def config_path():
 
 
 def config_stamp(path=None):
-    """A digest of the config file, or None if it is not there.
-
-    The sync on the poll compares this alongside the running servers, so a
-    config changed by anything else - a hand edit, the full sync, a
-    half-saved file that would not parse - is looked at again instead of
-    waiting for a server to come or go.
-
-    The contents rather than the modified time, because the edits that
-    matter most here keep both: 65536 and 90112 are the same eight bytes,
-    and Windows moves a file's timestamp in steps of about 16 ms, so a write
-    in the same step as the last reading would leave no mark at all.
-    """
-    try:
-        with open(path or config_path(), "rb") as f:
-            return hashlib.blake2b(f.read(), digest_size=16).digest()
-    except OSError:
-        return None
+    return clientsync.config_stamp(path or config_path())
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +340,38 @@ def _plan_options(plan, name, mnode, anchor, indent, wanted):
     return ["options: " + ", ".join(what)] if what else []
 
 
+_QUOTED_NUMBER = re.compile(r"\s*-?\d+(?:\.\d+)?\s*")
+
+
+def _unquote_sampling(plan, mnode):
+    """Turn sampling numbers written as strings back into numbers.
+
+    llama.cpp reads the request body with nlohmann::json, which will not take
+    "20" where it wants 20: the whole request is refused with "Field 'top_k':
+    type must be number, but is string". Only the type changes - the number
+    is the one already written - so this needs no preset, and is as safe for
+    an entry that is down as for one that is up. The variants are checked as
+    well as the options block, because opencode merges a variant over it and
+    sends the result.
+    """
+    blocks = [("", mnode.get("options"))]
+    v_node = mnode.get("variants")
+    blocks += [("variant %s " % k, n)
+               for k, n, _ in (v_node.members if v_node else [])]
+    what = []
+    for where, block in blocks:
+        for key, node, _ in (block.members if block else []):
+            canon = _OPTION_ALIASES.get(key, key)
+            if canon not in SAMPLING_OPTIONS or not isinstance(node.value, str) \
+                    or not _QUOTED_NUMBER.fullmatch(node.value):
+                continue
+            number = optimizer.to_number(node.value.strip(), canon)
+            plan.edits.append((node.start, node.end, json.dumps(number)))
+            what.append("%s%s %s -> %s" % (where, key, json.dumps(node.value),
+                                           json.dumps(number)))
+    return ["options: " + ", ".join(what)] if what else []
+
+
 def _limit_edits(plan, mnode, anchor, indent, context, max_tokens):
     """Tell opencode how much room the server actually has.
 
@@ -337,9 +381,14 @@ def _limit_edits(plan, mnode, anchor, indent, context, max_tokens):
     compacting at context minus output. Left stale, a 64k number against a
     262k server compacts at a quarter of the room there really is.
 
-    Only these two members are touched. A "limit" block can also carry an
-    "input", which opencode prefers for the compaction sum when it is there;
-    anything already written is kept.
+    A "limit" block can also carry an "input", and opencode uses that
+    instead of "context" for the compaction sum whenever it is there
+    (overflow.ts, usable()): `limit.input ? input - reserved : context -
+    output`. A stale "input" therefore makes the context written here count
+    for nothing, silently and in the one direction that hurts - it is
+    smaller than the window, so sessions compact early and nothing looks
+    broken. So it is removed rather than kept. Nothing else in the block is
+    touched.
     """
     wanted = {}
     if context:
@@ -352,9 +401,12 @@ def _limit_edits(plan, mnode, anchor, indent, context, max_tokens):
     old = dict((l_node.value if l_node else None) or {})
     what = ["%s %s -> %s" % (k, json.dumps(old.get(k)), json.dumps(v))
             for k, v in wanted.items() if old.get(k) != v]
+    if "input" in old:
+        what.append("input %s removed, it was shadowing the context"
+                    % json.dumps(old["input"]))
     if not what:
         return []
-    merged = dict(old)
+    merged = {k: v for k, v in old.items() if k != "input"}
     merged.update(wanted)
     if l_node is None:
         plan.edits.append((anchor.end, anchor.end, ',\n%s"limit": %s'
@@ -393,59 +445,31 @@ def _spec_for_config(model):
     return first
 
 
-class Plan:
-    def __init__(self, path, text):
-        self.path, self.text = path, text
-        self.edits = []         # (start, end, replacement)
-        self.changed = []       # "provider/model: what"
-        self.skipped = []       # "provider/model: why"
-        self.notes = []
-
-    @property
-    def new_text(self):
-        out = self.text
-        for start, end, repl in sorted(self.edits, key=lambda e: e[0],
-                                       reverse=True):
-            out = out[:start] + repl + out[end:]
-        return out
-
-    def summary(self):
-        parts = []
-        if self.changed:
-            parts.append("Will change:\n" + "\n".join("  " + c for c in self.changed))
-        else:
-            parts.append("Nothing to change - opencode already matches.")
-        if self.skipped:
-            parts.append("Left alone:\n" + "\n".join("  " + s for s in self.skipped))
-        if self.notes:
-            parts.append("Notes:\n" + "\n".join("  " + n for n in self.notes))
-        return "\n\n".join(parts)
-
-
 def plan_sync(path=None, models=None, loaded=None):
     """Read opencode's config and work out the edits; writes nothing."""
     path = path or config_path()
     with open(path, encoding="utf-8") as f:
         text = f.read()
     root = parse(text)
-    plan = Plan(path, text)
+    plan = Plan(path, text, CLIENT)
     if models is None:
         models = backends.get("llamacpp").list_models()
     # A single-model llama-server answers to any name, so the config may use
     # a loose file's name (Qwen3.6-35B-A3B-UD-Q4_K_XL) rather than its path.
     by_id = {m.label: m for m in models if m.source == "folder"}
     by_id.update({m.id: m for m in models})
-    live = _live_by_port(loaded)
+    live = clientsync.live_by_port(loaded)
+    plan.notes.extend(audit_file(path))
     providers = root.get("provider")
     if providers is None:
         plan.notes.append("No providers in %s." % path)
         return plan
 
+    owned = set()                     # every "provider/model" that is ours
     new_variants = {}                 # "provider/model" -> (old, new) names
     for pid, pnode, _ in providers.members:
         base = str(((pnode.value or {}).get("options") or {}).get("baseURL") or "")
-        m = _LOCAL_URL.match(base)
-        port = int(m.group(1)) if m else 0
+        port = local_port(base)
         if not (backends.LLAMACPP_PORT <= port < backends.LLAMACPP_PORT + 50):
             continue
         models_node = pnode.get("models")
@@ -456,13 +480,19 @@ def plan_sync(path=None, models=None, loaded=None):
                 plan.skipped.append("%s: not a model Zoomies finds for "
                                     "llama.cpp." % name)
                 continue
+            sampling, why = _sampling_for_config(model)
+            # Before anything is planned, because what is about to be
+            # written is only worth reporting alongside the places it loses.
+            # This runs even for an entry the sync then skips: opencode goes
+            # on sending that entry's options either way.
+            owned.add(name)
+            plan.notes.extend(_audit_model(name, mid, mnode, sampling))
             spec = _spec_for_config(model)
             if spec.problem:
                 plan.skipped.append("%s: %s" % (name, spec.problem))
                 continue
             for note in spec.notes:
                 plan.notes.append("%s: %s" % (mid, note))
-            sampling, why = _sampling_for_config(model)
             if sampling is None:
                 # No single answer to write, so its options block is left as
                 # it is - but the reasoning half of the sync still applies.
@@ -470,9 +500,10 @@ def plan_sync(path=None, models=None, loaded=None):
             elif not sampling:
                 plan.notes.append(
                     "%s: no preset of its own holds sampling numbers, so "
-                    "opencode is left sending none and the server's own "
-                    "values stand. Save them into its preset to pin them."
-                    % name)
+                    "opencode is left sending none and whatever the server "
+                    "was started with stands, unless a note above says "
+                    "opencode has a guess of its own for this name. Save "
+                    "them into its preset to pin them." % name)
             # Only a running server can say how much room there is. A preset
             # holds what was last saved, not what was launched - the context
             # is typed into the form without saving it back, and llama.cpp
@@ -490,22 +521,8 @@ def plan_sync(path=None, models=None, loaded=None):
                         limits)
 
     _plan_agents(plan, root, new_variants)
+    plan.notes.extend(_audit_agents(root, owned))
     return plan
-
-
-def _live_by_port(loaded=None):
-    """{(port, name): model} for every llama.cpp server that is up."""
-    if loaded is None:
-        loaded = backends.get("llamacpp").list_loaded()
-    live = {}
-    for model in loaded:
-        port = _LOCAL_URL.match(str(model.endpoint or ""))
-        if model.backend != "llamacpp" or not model.context or not port:
-            continue
-        for key in (model.id, model.label):
-            if key:
-                live[(int(port.group(1)), key)] = model
-    return live
 
 
 def plan_limits(path=None, loaded=None):
@@ -516,36 +533,44 @@ def plan_limits(path=None, loaded=None):
     taken from a preset: llama.cpp can hand out less than was asked for, and
     what it handed out is what opencode has to believe.
 
-    Only models that are up are touched. An entry for something not loaded
-    keeps whatever it has - it says nothing about a server that isn't there.
+    Only models that are up have their limits touched. An entry for
+    something not loaded keeps whatever it has - it says nothing about a
+    server that isn't there.
+
+    The one thing done to every entry on a local port is _unquote_sampling:
+    a sampling number saved as a string makes llama.cpp refuse every request
+    for that model, and fixing it changes no value, so it does not wait for
+    the full sync's button.
     """
     path = path or config_path()
     with open(path, encoding="utf-8") as f:
         text = f.read()
     root = parse(text)
-    plan = Plan(path, text)
-    live = _live_by_port(loaded)
+    plan = Plan(path, text, CLIENT)
+    live = clientsync.live_by_port(loaded)
     providers = root.get("provider")
     if providers is None or not live:
         return plan
 
     for pid, pnode, _ in providers.members:
         base = str(((pnode.value or {}).get("options") or {}).get("baseURL") or "")
-        match = _LOCAL_URL.match(base)
-        if not match:
+        port = local_port(base)
+        if not port:
             continue
-        port = int(match.group(1))
         models_node = pnode.get("models")
         for mid, mnode, key_start in (models_node.members if models_node else []):
-            model = live.get((port, mid))
-            if model is None or not mnode.members:
+            if not mnode.members:
                 continue
-            indent = _indent_at(text, mnode.members[0][2])
-            anchor = mnode.members[0][1]
-            what = _limit_edits(
-                plan, mnode, anchor, indent, model.context,
-                backends.max_tokens_for(
-                    model.context, _preset_max_tokens([model.id, model.label])))
+            what = _unquote_sampling(plan, mnode)
+            model = live.get((port, mid))
+            if model is not None:
+                indent = _indent_at(text, mnode.members[0][2])
+                anchor = mnode.members[0][1]
+                what = _limit_edits(
+                    plan, mnode, anchor, indent, model.context,
+                    backends.max_tokens_for(
+                        model.context,
+                        _preset_max_tokens([model.id, model.label]))) + what
             if what:
                 plan.changed.append("%s/%s: %s" % (pid, mid, "; ".join(what)))
     return plan
@@ -636,20 +661,179 @@ def _plan_agents(plan, root, new_variants):
                                     aname, chosen, target, " / ".join(live)))
 
 
-def write(plan, backup=True):
-    """Back up the config, then write the planned text. Returns the backup.
+# --------------------------------------------------------------------------
+# where a value written here loses to something downstream
+#
+# opencode's config is not the only thing opencode reads, and an "options"
+# block is not sent verbatim. Another config file, an agent, a variant, the
+# provider's own handling of some option names, and opencode's sampling
+# defaults for names it recognises can each beat a value written here - and
+# none of them look broken from the config alone, which is the whole reason
+# they are worth a report. The code each one comes from is named so it can
+# be checked again when opencode changes.
+# --------------------------------------------------------------------------
 
-    backup=False keeps one rolling copy instead of a dated one: the sync
-    that runs on every load would otherwise fill the folder with them.
+# What the openai-compatible provider does with an options block: it spreads
+# it into the request body, then overwrites a handful of keys and reads four
+# more as its own (openai-compatible-chat-language-model.ts, getArgs). A
+# Zoomies value under any of these names never reaches llama.cpp.
+OPTIONS_EATEN = {
+    "user": "the provider claims it as its own user field",
+    "reasoningEffort": "the provider re-emits it as reasoning_effort",
+    "textVerbosity": "the provider re-emits it as verbosity",
+    "thinking_budget": "the provider re-emits it after the spread",
+    "reasoning_effort": "the provider overwrites it after the spread",
+    "verbosity": "the provider overwrites it after the spread",
+    "messages": "the provider overwrites it with the conversation",
+    "tools": "the provider overwrites it with the tool definitions",
+    "tool_choice": "the provider overwrites it with the tool choice",
+}
+
+# Everything a variant is for. A variant is merged over the options block
+# (request.ts, prepare: base < model.options < agent.options < variant), so
+# a sampling number parked in one silently outranks the model's own.
+VARIANT_KEYS = ("chat_template_kwargs", "disabled")
+
+# What an agent can set that outranks the model's options for the same
+# reason. "temperature" and "topP" are not merged into the block at all -
+# they are the ai-sdk's own parameters, and an agent's value replaces
+# opencode's for them outright.
+AGENT_OVERRIDES = ("options", "temperature", "topP")
+
+
+def _opencode_sampling_guesses(model_id):
+    """What opencode sends for this name when nothing is written for it.
+
+    transform.ts picks temperature and top_p off the model id and hands them
+    to the ai-sdk, which writes them into the body before the options block
+    is spread over it. So a number Zoomies writes wins - but where Zoomies
+    writes none, this is what the model gets, and not, as the sync's own
+    note says, whatever the server was started with.
+
+    Its top_k guesses are left out on purpose: the openai-compatible
+    provider drops the ai-sdk's topK with an "unsupported" warning, so they
+    reach nothing. Its gemini rules are left out too - they turn on a list
+    of model-name patterns that means nothing to a local .gguf.
     """
-    new_text = plan.new_text
-    parse(new_text)                   # never write something opencode can't read
-    backup = ("%s.bak-%s" % (plan.path, time.strftime("%Y%m%d-%H%M%S"))
-              if backup else plan.path + ".bak-auto")
-    with open(backup, "w", encoding="utf-8", newline="") as f:
-        f.write(plan.text)
-    tmp = plan.path + ".zoomies-tmp"
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
-        f.write(new_text)
-    os.replace(tmp, plan.path)
-    return backup
+    lowered = model_id.lower()
+    out = {}
+    for mark in ("north-mini-code", "glm-4.6", "glm-4.7", "minimax-m2"):
+        if mark in lowered:
+            out["temperature"] = 1
+    if "kimi-k2" in lowered:
+        out["temperature"] = 1 if any(
+            s in lowered for s in ("thinking", "k2.", "k2p", "k2-5")) else 0.6
+    for mark in ("minimax-m2", "kimi-k2.5", "kimi-k2p5", "kimi-k2-5"):
+        if mark in lowered:
+            out["top_p"] = 0.95
+    return out
+
+
+def _audit_model(name, mid, mnode, sampling):
+    """What will be ignored or overruled for this one model."""
+    out = []
+    entry = mnode.value or {}
+    options = entry.get("options") or {}
+
+    for key in options:
+        if key in OPTIONS_EATEN:
+            out.append("%s: options.%s never reaches llama.cpp - %s."
+                       % (name, key, OPTIONS_EATEN[key]))
+
+    for level, body in (entry.get("variants") or {}).items():
+        stray = [k for k in (body or {}) if k not in VARIANT_KEYS]
+        if stray:
+            out.append("%s: variant %r also sets %s, and a variant outranks "
+                       "the options block - move it into the preset."
+                       % (name, level, ", ".join(sorted(stray))))
+
+    # What will be in the options block once this sync has run: what Zoomies
+    # is about to write, or - when it has no single answer and leaves the
+    # block alone - whatever is written there now. Either way a number in it
+    # is spread over opencode's own guess and wins; it is only where nothing
+    # is left that the guess decides.
+    effective = sampling if sampling is not None else {
+        _OPTION_ALIASES.get(k, k): v for k, v in options.items()}
+    for key, value in _opencode_sampling_guesses(mid).items():
+        if effective.get(key) is None:
+            out.append("%s: nothing here sets %s, so opencode sends its own "
+                       "%s %s for this name rather than leaving the server's "
+                       "- save a %s into its preset to overrule it."
+                       % (name, key, key, json.dumps(value), key))
+
+    limit = entry.get("limit") or {}
+    output = limit.get("output")
+    if isinstance(output, (int, float)) and output > backends.MAX_TOKENS_CAP:
+        out.append("%s: limit.output %s is above the %d opencode honours, so "
+                   "it claims a length it never sends."
+                   % (name, json.dumps(output), backends.MAX_TOKENS_CAP))
+    # _limit_edits takes this out, but only for a model whose server is up -
+    # that is the only thing allowed to say what the window is. For one that
+    # is down it stays, still shadowing the context, so it is said instead.
+    if "input" in limit:
+        out.append("%s: limit.input %s is what opencode compacts against, "
+                   "not limit.context - load the model and the sync will "
+                   "take it out." % (name, json.dumps(limit["input"])))
+    return out
+
+
+def _audit_agents(root, owned):
+    """Agents that outrank the options block of a model Zoomies owns."""
+    out = []
+    agents = root.get("agent")
+    for aname, anode, _ in (agents.members if agents else []):
+        cfg = anode.value or {}
+        if cfg.get("model") not in owned or cfg.get("disable") is True:
+            continue
+        keys = [k for k in AGENT_OVERRIDES if cfg.get(k) is not None]
+        if keys:
+            out.append("agent %s: its %s outranks %s's own numbers."
+                       % (aname, ", ".join(keys), cfg["model"]))
+    return out
+
+
+def audit_file(path=None):
+    """Where this file is not the last word, before a model is even read.
+
+    opencode merges config.json, then opencode.json, then opencode.jsonc out
+    of its global folder, then $OPENCODE_CONFIG, then $OPENCODE_CONFIG_CONTENT
+    and every opencode.json it finds walking up from the directory it was
+    started in (config.ts, loadGlobal and load). Later wins, and the merge is
+    per key, so a single temperature in a project's own config replaces this
+    one and leaves everything else here standing - which is exactly the shape
+    of drift that reads as a Zoomies bug.
+    """
+    path = path or config_path()
+    out = []
+    folder = config_folder()
+    for name in GLOBAL_FILES:
+        other = os.path.join(folder, name)
+        if other == path or not os.path.exists(other):
+            continue
+        try:
+            with open(other, encoding="utf-8") as f:
+                root = parse(f.read())
+        except (OSError, ValueError):
+            out.append("%s sits beside the file being written and could not "
+                       "be read; opencode merges it too." % name)
+            continue
+        claimed = [k for k in ("provider", "model", "small_model", "agent")
+                   if root.get(k) is not None]
+        if claimed:
+            out.append("%s also sets %s. opencode merges it before this file, "
+                       "so those lose - edits made there do nothing."
+                       % (name, ", ".join(claimed)))
+    if os.environ.get("OPENCODE_CONFIG_CONTENT"):
+        out.append("OPENCODE_CONFIG_CONTENT is set, and opencode merges it "
+                   "after every file - whatever is in it wins over this.")
+    if not os.environ.get("OPENCODE_DISABLE_PROJECT_CONFIG"):
+        out.append("A project's own opencode.json, in any directory opencode "
+                   "is started in, is merged after this file and wins per "
+                   "key. Zoomies cannot see those; set "
+                   "OPENCODE_DISABLE_PROJECT_CONFIG to rule them out.")
+    return out
+
+
+def write(plan, backup=True):
+    """Back up the config, then write the planned text. Returns the backup."""
+    return clientsync.write(plan, backup, validate=parse)
