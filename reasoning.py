@@ -9,6 +9,9 @@ template and reports the levels it understands:
     Qwen3.6, Ornith, Gemma 4, Laguna   enable_thinking            off / on
     Qwen3.8                            enable_thinking + reasoning_effort
                                        off / low / medium / xhigh
+    Qwen4                              enable_thinking + reasoning_effort
+                                       off / low / high / xhigh, where off
+                                       must send reasoning_effort "off" too
     Granite 4.2                        enable_thinking + low_effort
                                        off / low-effort / on
     Muse Glimmer                       reasoning_strength, no off switch
@@ -174,6 +177,12 @@ def _default_value(text, var):
     for pattern in (r"%s\s*\|\s*default\(\s*['\"](\w+)['\"]" % v,
                     r"%s\s+if\s+%s\s+is\s+defined[^%%}]*?else\s*['\"](\w+)['\"]"
                     % (v, v),
+                    # Qwen4 first defaults the variable to none, then picks
+                    # the real default where it is used:
+                    # `effort = reasoning_effort if reasoning_effort is not
+                    # none else 'high'`.
+                    r"%s\s+if\s+%s\s+is\s+not\s+none\s+else\s*['\"](\w+)['\"]"
+                    % (v, v),
                     # A statement rather than an expression - the
                     # harmony template (gpt-oss) writes its default as
                     # `{%- if x is not defined %}` guarding a
@@ -228,7 +237,7 @@ def detect(text, model_id="", extra_flags="", source="chat template"):
     switch = _reads(text, SWITCH)
 
     # String-valued knob: the template's own list first, the docs second.
-    value_var, values, default_value = "", [], ""
+    value_var, values, default_value, off_value = "", [], "", ""
     for var in VALUE_VARS:
         if not _reads(text, var):
             continue
@@ -253,7 +262,15 @@ def detect(text, model_id="", extra_flags="", source="chat template"):
             notes.append("Also reads %s; only %s is offered." % (var, value_var))
             continue
         value_var = var
-        values = _ordered([v for v in found if not (switch and v == "none")])
+        # Beside a switch, "off" in the list is not an effort level but the
+        # other half of the off switch. Qwen4's template raises on
+        # enable_thinking=false with any effort but "off", and on "off" with
+        # enable_thinking=true - so the off level must send both, or a server
+        # launched at "high" turns a request for "off" into false + high
+        # (llama.cpp merges kwargs key by key) and every reply into an error.
+        off_value = "off" if switch and "off" in found else ""
+        values = _ordered([v for v in found
+                           if not (switch and v in ("none", "off"))])
         default_value = _default_value(text, var)
         if default_value not in values:
             return Spec(source=source, thinks=True, problem=(
@@ -287,7 +304,8 @@ def detect(text, model_id="", extra_flags="", source="chat template"):
         kwargs[name] = kw
 
     if switch:
-        add("off", {SWITCH: False})
+        add("off", dict({SWITCH: False},
+                        **({value_var: off_value} if off_value else {})))
     for name, label in flags:
         add(label, dict(on, **dict(quiet, **{name: True})))
     if value_var:
