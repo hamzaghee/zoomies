@@ -95,6 +95,37 @@ MUSE = """\
 <think>
 """
 
+# Qwen4-35B-A3B, from the template inside the Unsloth UD-IQ4_XS .gguf
+# (2026-12-04). Both variables are defaulted to none and the real default is
+# picked later, and the template refuses either half of the switch on its
+# own: enable_thinking=false beside any effort but "off", and "off" beside
+# enable_thinking=true.
+QWEN4 = """\
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}
+"""
+
+QWEN4_ID = (r"C:\Users\Hamza\.cache\huggingface\hub"
+            r"\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+
 # A model id for each, flattened the way _documented flattens it. The
 # llama.cpp backend uses the full path as the id, so the real gpt-oss id is
 # a path - the match has to survive that.
@@ -185,6 +216,46 @@ class BothHalvesAreNeeded(unittest.TestCase):
         # model_identity is defaulted the same way two lines earlier.
         self.assertEqual(
             reasoning._default_value(HARMONY, "reasoning_strength"), "")
+
+
+class Qwen4(unittest.TestCase):
+    """A switch and an effort list that both say "off" - and refuse to
+    hear it from only one of them."""
+
+    def spec(self):
+        return reasoning.detect(QWEN4, QWEN4_ID)
+
+    def test_four_levels_with_off_once(self):
+        self.assertEqual(self.spec().levels, ("off", "low", "high", "xhigh"))
+
+    def test_the_default_is_high(self):
+        # Written as `x if x is not none else 'high'` after x was defaulted
+        # to none; before 2026-12-04 this was reported as no default at all.
+        spec = self.spec()
+        self.assertEqual(spec.problem, "")
+        self.assertEqual(spec.default, "high")
+        self.assertEqual(
+            reasoning._default_value(QWEN4, "reasoning_effort"), "high")
+
+    def test_off_sends_both_halves(self):
+        # A server launched at "high" merges a request's kwargs key by key;
+        # enable_thinking=false alone would arrive beside "high" and the
+        # template would raise on every request.
+        spec = self.spec()
+        self.assertEqual(spec.off, "off")
+        self.assertEqual(spec.kwargs["off"],
+                         {"enable_thinking": False, "reasoning_effort": "off"})
+
+    def test_every_thinking_level_names_the_switch(self):
+        # The reverse case: a server launched with thinking off must not
+        # leave enable_thinking=false under a request for "high".
+        spec = self.spec()
+        for level in ("low", "high", "xhigh"):
+            self.assertEqual(spec.kwargs[level],
+                             {"enable_thinking": True, "reasoning_effort": level})
+
+    def test_preserve_thinking_is_not_offered_as_a_level(self):
+        self.assertNotIn("preserve", " ".join(self.spec().notes))
 
 
 class OtherModelsAreUnmoved(unittest.TestCase):
